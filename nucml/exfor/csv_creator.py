@@ -16,30 +16,23 @@ def _read_additional_features(tmp_path):
     ws_csv_reader = partial(pd.read_csv, delim_whitespace=True, header=None)
     py_reader = partial(pd.read_csv, header=None, engine="python")
 
-    # Reading experiments reaction notation
+    # 这些文本文件由 parsing.get_all() 生成。不同字段的分隔方式不完全相同，
+    # 因此根据 EXFOR 标签格式分别使用空白分隔或 python engine 自定义分隔符。
     df1 = ws_csv_reader(os.path.join(tmp_path, "reaction_notations.txt"), names=["Reaction", "Reaction_Notation"])
-    # Reading Experiment Titles
     df2 = py_reader(os.path.join(tmp_path, "titles.txt"), sep="#TITLE      ", names=["Keyword", "Title"])
-    # Reading Data Points per Experiment
     df3 = ws_csv_reader(os.path.join(tmp_path, "data_points_per_experiment_refined.txt"), names=["Data", "Multiple"])
-    # Reading Experiment Year
     df4 = ws_csv_reader(os.path.join(tmp_path, "years.txt"), names=["Keyword", "Year"])
-    # Reading Experiment Date
     df5 = py_reader(os.path.join(tmp_path, "authors.txt"), sep="    ", names=["Keyword", "Author"])
-    # Reading Experiment Institute
     df6 = py_reader(os.path.join(tmp_path, "institutes.txt"), sep="  ", names=["Keyword", "Institute"])
-    # Reading Experiment Year
     df7 = ws_csv_reader(os.path.join(tmp_path, "dates.txt"), names=["Keyword", "Date"])
-    # Reading Experiment Refere
     df8 = py_reader(os.path.join(tmp_path, "references.txt"), sep="#REFERENCE  ", names=["Keyword", "Reference"])
-    # Reading Dataset Number
     df9 = py_reader(os.path.join(tmp_path, "dataset_num.txt"), sep="#DATASET    ", names=["Keyword", "Dataset_Number"])
-    # Reading EXFOR entry number
     df10 = py_reader(os.path.join(tmp_path, "entry.txt"), sep="#ENTRY      ", names=["Keyword", "EXFOR_Entry"])
-    # Reading reference code
     df11 = py_reader(os.path.join(tmp_path, "refcode.txt"), sep="#REF-CODE   ", names=["Keyword", "Reference_Code"])
 
-    # Merging Datapoints, notation and titles and expanding based on datapoints
+    # EXFOR 的标题、作者、年份等元数据通常是一组实验一行；数值截面数据则是一组实验多行。
+    # Multiple 记录了每组实验包含的数据点数，所以需要按 Multiple 重复元数据行，
+    # 使其和 all_cross_sections_v1.txt 中的每个数值数据点一一对齐。
     logging.info("EXFOR CSV: Expanding information based on the number of datapoints per experimental campaign...")
     pre_final = pd.concat([df3, df1, df2, df4, df5, df6, df7, df8, df9, df10, df11], axis=1)
     final = pre_final.reindex(pre_final.index.repeat(pre_final.Multiple))
@@ -57,7 +50,8 @@ def _read_additional_features(tmp_path):
 def _merge_additional_features(df, tmp_path):
     final = _read_additional_features(tmp_path)
 
-    # Assign newly extracted data to main dataframe
+    # 将展开后的元数据列写回主截面 DataFrame。缺失的文本字段使用可读默认值，
+    # 后续用户筛查数据时可以区分“真实为空”和“解析未找到”。
     fillna_defaults = {
         'Title': "No Title Found. Check EXFOR.",
         'Reference': "No Reference Found. Check EXFOR.",
@@ -78,6 +72,8 @@ def _merge_additional_features(df, tmp_path):
 
 
 def _format_projectiles(df):
+    # C4 中 projectile 使用整数编码；这里转成可读名称，并同时生成 Z/A/N，
+    # 便于多 projectile 模型直接使用入射粒子的核组成作为特征。
     df = df.replace({
         'Projectile': {1: "neutron", 1001: "proton", 2003: "helion", 0: "gamma", 1002: "deuteron", 2004: "alpha"}})
 
@@ -100,6 +96,8 @@ def _format_projectiles(df):
 
 
 def _append_ame(df_workxs):
+    # AME_Natural_Properties_w_NaN 提供核素质量、结合能、分离能等核结构特征。
+    # EXFOR 和 AME 的列名不完全一致，先重命名为统一的 N/Z/A/Element_Flag 后再合并。
     masses = pd.read_csv(os.path.join(ame_dir_path, "AME_Natural_Properties_w_NaN.csv")).rename(
         columns={'N': 'Neutrons', 'A': 'Mass_Number', 'Neutrons': 'N', 'Mass_Number': 'A', 'Flag': 'Element_Flag'})
     df_workxs = df_workxs.reset_index(drop=True)
@@ -113,6 +111,8 @@ def _append_ame(df_workxs):
 
 
 def _calculate_energy_data_elv_uncertainty(df):
+    # 原始 C4 常给出绝对不确定度。先转换为相对不确定度，后续可按 MT、机构、
+    # 同位素等分组求均值，用来补齐缺失的不确定度。
     df["Uncertainty_E"] = df["dEnergy"]/df["Energy"]
     df["Uncertainty_D"] = df["dData"]/df["Data"]
     df["Uncertainty_ELV"] = df["dELV/HL"]/df["ELV/HL"]
@@ -120,7 +120,8 @@ def _calculate_energy_data_elv_uncertainty(df):
 
 
 def _reorder_imputed_dataframe(df):
-    # Use this for ordering
+    # 输出列顺序按“EXFOR 原始信息 -> 派生 projectile 特征 -> AME/核数据特征”组织，
+    # 方便人读 CSV，也方便 load_exfor_ml_ready() 识别前段连续特征。
     new_order = list(df.columns)[:35]
     new_order_2 = list(df.columns)[-6:]
     new_order.extend(new_order_2)
@@ -160,13 +161,18 @@ def impute_original_exfor(heavy_path, tmp_path, mode, append_ame=True, MF_number
     df = pd.read_csv(csv_name)
 
     if append_ame:
+        # 先拼接 AME，再过滤 MF=3；这样丢弃行之前能保留所有可匹配核素的结构特征。
         df = _append_ame(df)
 
+    # MF=3 表示反应截面数据，是 NucML 监督学习管线的主要目标。
+    # Cos/LO 与 dCos/LO 不是该建模任务的核心字段，因此在这里移除。
     df[['MF', 'MT']] = df[['MF', 'MT']].astype(str)
     df = df[df["MF"] == MF_number].drop(columns=["MF", "Cos/LO", "dCos/LO"])
 
     df = _calculate_energy_data_elv_uncertainty(df)
 
+    # 不确定度按多个粒度逐步补齐：先按 MT、机构、同位素分组使用组均值，
+    # 再用 I78 对激发能/半衰期相关不确定度做补齐。
     for uncertainty_col in ['Uncertainty_E', 'Uncertainty_D', 'Uncertainty_ELV']:
         for interpolation_col in ['MT', 'Institute', 'Isotope']:
             df[uncertainty_col] = df[[interpolation_col, uncertainty_col]].groupby(
@@ -182,6 +188,8 @@ def impute_original_exfor(heavy_path, tmp_path, mode, append_ame=True, MF_number
     df.dData = df.dData.replace(to_replace=np.nan, value=0)
     df[["dELV/HL", 'ELV']] = df[["dELV/HL", 'ELV']].replace(to_replace=np.nan, value=0)
 
+    # 其余缺失值用 0 兜底，随后添加几何半径相关特征。
+    # 半径采用经验公式 R = 1.25 * A^(1/3)，中子/核半径比作为附加尺度特征。
     df.fillna(value=0, inplace=True)
 
     df["Nucleus_Radius"] = 1.25 * np.power(df["A"], 1/3)
@@ -195,41 +203,41 @@ def impute_original_exfor(heavy_path, tmp_path, mode, append_ame=True, MF_number
 
 
 def _parse_neutrons_protons_mass_number(df):
-    # make string version of original column
+    # Target_ZA 是紧凑的 ZZAAA 编码；先补齐到 5 位，再拆出 Z 和 A。
     df['Target_ZA'] = df['Target_ZA'].astype(str)
 
-    # Making Sure all rows have the same number of values
+    # 保证每一行都有相同字符长度，避免氢、氦等轻核素解析错位。
     max_length = 5
     df.Target_ZA = df.Target_ZA.apply(lambda x: '0'*(max_length - len(x)) + x)
 
-    # Target feature is formated as ZZAAA
     df['Z'] = df['Target_ZA'].str[0:2].astype(int).fillna(0)
     df['A'] = df['Target_ZA'].str[2:5].astype(int).fillna(0)
 
-    # Calculating number of neutrons = mass number - protons
+    # 中子数由质量数减质子数得到，是后续 AME 合并和特征工程的关键键。
     df['N'] = df['A'] - df["Z"]
     return df
 
 
 def _parse_and_format_numerical_columns(df):
-    # Defining Numerical Columns to Fix and casting them as strings
+    # EXFOR C4 数值字段是定宽科学计数法，常省略 "E" 标记。
+    # 先按字符串清理，再在指数符号前补上 "E"，最后统一转 float。
     cols = ["Energy", "dEnergy", "Data", "dData", "Cos/LO", "dCos/LO", "ELV/HL", "dELV/HL"]
     df[cols] = df[cols].astype(str)
     df[cols] = df[cols].replace(to_replace="         ", value=np.nan)
 
-    # We now strip values that may contain quatation marks and starting and trailing spaces
+    # 去掉引号和首尾空白，空字符串视为缺失值。
     for col in cols:
         df[col] = df[col].str.strip("\"").strip()
 
     df[cols] = df[cols].replace(to_replace="", value=np.nan)
 
-    # For the numerical values we know per formatting that each of them should be 9 characters in length
+    # C4 数值字段固定 9 个字符；左侧补空格后才能可靠检查第 6/7 位的指数符号。
     max_length = 9
 
     for col in cols:
         df[col] = df[col].apply(lambda x: x if pd.isnull(x) else ' '*(max_length - len(x)) + x)
 
-    # Add appropiate formating for python to recognize it as numerical
+    # Python 无法直接识别 "1.234+5" 这类 C4 表达，需转成 "1.234E+5"。
     for col in cols:
         new_col = []
         values = df[col].values
@@ -248,7 +256,7 @@ def _parse_and_format_numerical_columns(df):
                 new_col.append(x)
         df[col] = new_col
 
-    # We now convert the columns to numerical
+    # 完成格式修复后再转 float，保留 NaN 供后续插值/填补逻辑处理。
     for col in cols:
         df[col] = df[col].astype(float)
 
@@ -257,6 +265,8 @@ def _parse_and_format_numerical_columns(df):
 
 
 def _make_metadata_exfor_status_readable(df):
+    # 将 EXFOR 的紧凑状态码转成可读标签；这些标签后续既可用于筛选，
+    # 也可作为 one-hot 分类特征进入模型。
     metastate_dict = {
         " ": "All_or_Total", "G": "Ground", "1": "M1", "2": "M2", "3": "M3", "4": "M4", "5": "M5", "?": "Unknown",
         "+": "More_than_1", "T": "All_or_Total"}
@@ -303,18 +313,19 @@ def csv_creator(heavy_path, tmp_path, mode, append_ame=True):
     df = pd.read_csv(
         os.path.join(heavy_path, "all_cross_sections_v1.txt"), names=colnames, header=None, index_col=False, sep=";")
 
+    # 主数值表先完成核素编码、数值格式和状态码清理，再与实验元数据和 AME 表合并。
     df = _parse_neutrons_protons_mass_number(df)
     df = _parse_and_format_numerical_columns(df)
     df = _make_metadata_exfor_status_readable(df)
 
     cat_cols = ["Target_Metastable_State", "MF", "MT", "I78", "Product_Metastable_State", "Center_of_Mass_Flag"]
 
-    # Convering all columns to strings and stripping whitespace
+    # 类别列保留字符串形式，并去除 C4 定宽字段带来的空白。
     for col in cat_cols:
         df[col] = df[col].astype(str)
         df[col] = df[col].str.strip("\"").strip()
 
-    # Replace empty values in I78 for L representing Low
+    # I78 描述 ELV/HL 列的物理含义，把缩写展开成更容易理解的类别名。
     df = df.replace({"I78": {
         "E2": "Secondary_Energy", "LVL": "Level", "HL": "Half_Life", "DLV": "Level_Range",
         "EXC": "Excitation", "DE2": "Secondary_Energy_Range", "MIN": "Minimum_Energy",
@@ -327,7 +338,7 @@ def csv_creator(heavy_path, tmp_path, mode, append_ame=True):
 
     element_w_a = objects.load_zan()
     element_w_a = pd.DataFrame.from_dict(element_w_a, orient='index')
-    # There are no molecular
+    # EXFOR 中存在 heavy water 这类非普通核素条目，手动补充映射以保证 merge 不丢行。
     element_w_a.loc['12019'] = ['Heavy Water', 19, 1, 20, "Heavy Water"]
 
     df = df.merge(element_w_a, on=['N', 'Z', 'A'], how='left')

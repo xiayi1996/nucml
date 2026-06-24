@@ -21,6 +21,8 @@ def get_c4_names(c4_directory):
     Raises:
         FileNotFoundError: If no C4 files are found an error will be raised.
     """
+    # EXFOR C4 文件名中常带数字编号，natsorted 可按自然数字顺序排序，
+    # 让解析输出在不同平台上更稳定，便于后续按行合并元数据。
     names = natsorted(general_utilities.get_files_w_extension(c4_directory, ".c4"))
     if len(names) == 0:
         raise FileNotFoundError("No .C4 files found. Check your provided path.")
@@ -28,7 +30,9 @@ def get_c4_names(c4_directory):
 
 
 def _extract_basic_data_from_c4(c4_file, tmp_path, heavy_path):
-    # Extract experimental data, authors, years, institutes, and dates
+    # 第一遍扫描 C4 文件：抽取数值截面数据以及单行元数据。
+    # 数值区位于固定的 #---><----> 分隔线和 #/DATA 之间，直接追加到 heavy 文件；
+    # 作者、年份、机构等标签写到 tmp 文件，等待 csv_creator 按数据点数展开。
     with open(c4_file) as infile, \
             open(os.path.join(heavy_path, "all_cross_sections.txt"), 'a') as num_data, \
             open(os.path.join(tmp_path, 'authors.txt'), 'a') as authors, \
@@ -55,6 +59,7 @@ def _extract_basic_data_from_c4(c4_file, tmp_path, heavy_path):
                 copy = False
                 date.write(line)
             elif line.startswith(r"#---><---->o<-><-->ooo<-------><-------><-------><-------><-------><-------><-------><-------><-><-----------------------><---><->o"):  # noqa
+                # 该长分隔线是 C4 数值表头的结束标记；后续非标签行就是定宽数值记录。
                 copy = True
             elif line.startswith(r"#/DATA"):
                 copy = False
@@ -63,6 +68,8 @@ def _extract_basic_data_from_c4(c4_file, tmp_path, heavy_path):
 
 
 def _write_complex_data(outfile, lines, idx, line):
+    # TITLE、REFERENCE、REACTION 等字段可能被 EXFOR 拆成多行，并用 "#+"
+    # 表示续行。这里把最多三段续行拼回一行，保证后续 DataFrame 对齐。
     detection_point = r"#+"
     if not lines[idx + 2].startswith(detection_point):
         outfile.write(line)
@@ -79,6 +86,8 @@ def _write_complex_data(outfile, lines, idx, line):
 
 
 def _extract_complex_data_from_c4(c4_file, tmp_path):
+    # 第二遍扫描 C4 文件：处理可能跨行的标题、参考文献、反应式和数据点数量。
+    # 这些字段不能像基本标签那样直接逐行复制，需要检测续行并拼接。
     with open(c4_file, "r") as infile, \
             open(os.path.join(tmp_path, 'titles.txt'), 'a') as titles, \
             open(os.path.join(tmp_path, 'references.txt'), 'a') as references, \
@@ -126,7 +135,8 @@ def get_all(c4_list, heavy_path, tmp_path, mode="neutrons"):
     if len(c4_list) == 0:
         raise FileNotFoundError("No .c4 files found.")
 
-    # This will be appended to the previous directories
+    # tmp_path 保存轻量文本元数据，heavy_path 保存大体量截面数据。
+    # reset=True 确保同一 mode 重跑时不会把旧解析结果追加进新结果。
     tmp_path = os.path.join(tmp_path, "Extracted_Text_" + mode + "/")
     heavy_path = os.path.join(heavy_path, "EXFOR_" + mode + "/")
     general_utilities.initialize_directories([tmp_path, heavy_path], reset=True)
@@ -137,11 +147,13 @@ def get_all(c4_list, heavy_path, tmp_path, mode="neutrons"):
     for c4_file in c4_list:
         _extract_basic_data_from_c4(c4_file, tmp_path, heavy_path)
 
-    # Extract titles, references, and number of data points per experiment...")
+    # 标题、参考文献和反应式等复杂字段单独处理，避免在第一遍数值扫描中
+    # 混入多行续写逻辑，降低 C4 解析出错时的定位难度。
     for c4_file in c4_list:
         _extract_complex_data_from_c4(c4_file, tmp_path)
 
-    # Format experimental data
+    # C4 数值区是定宽格式。这里按 EXFOR C4 列边界插入分隔符，转成
+    # pandas 更容易读取的分号分隔文本。
     output_path = os.path.join(heavy_path, "all_cross_sections_v1.txt")
     indexex = [5, 11, 12, 15, 19, 20, 21, 22, 31, 40, 49, 58, 67, 76, 85, 94, 97, 122, 127, 130]
     general_utilities._write_file_with_separators(cross_section_file, output_path, indexex, ";")

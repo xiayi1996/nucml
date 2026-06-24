@@ -28,7 +28,8 @@ def train_knn(x_train, y_train, x_test, y_test, k_list, save_models=False, save_
     Returns:
         DataFrame: Contains performance metrics for all trained models.
     """
-    # Creating DataFrame to store performance regression metrics
+    # 每个 k 值训练一个模型，并把训练/测试误差、模型路径、训练耗时写成一行。
+    # 这个结果表既是调参记录，也是后续挑选最佳模型和清理模型目录的输入。
     model_error_metrics = pd.DataFrame(columns=[
         "id", "train_mae", "train_mse", "train_evs", "train_mae_m", "train_r2",
         "test_mae", "test_mse", "test_evs", "test_mae_m", "test_r2",
@@ -37,6 +38,8 @@ def train_knn(x_train, y_train, x_test, y_test, k_list, save_models=False, save_
     for i in k_list:
         start_training_time = time.time()
         print("Training kNN with k = {}".format(i))
+        # KNN 用 distance 权重可以让近邻样本对截面预测贡献更大；
+        # n_jobs=-1 让 scikit-learn 尽量使用可用 CPU 加速查询。
         neigh_model = KNeighborsRegressor(
             n_neighbors=i, weights='distance', algorithm='auto', leaf_size=30, p=2,
             metric='minkowski', metric_params=None, n_jobs=-1)
@@ -47,6 +50,7 @@ def train_knn(x_train, y_train, x_test, y_test, k_list, save_models=False, save_
         stop_training_time = time.time()
 
         print("Calculating error metrics...")
+        # 训练集误差用于识别过拟合，测试集误差用于比较泛化能力。
         y_hat_train = neigh_model.predict(x_train)
         train_error_metrics = model_utils.regression_error_metrics(y_hat_train, y_train)
 
@@ -58,6 +62,7 @@ def train_knn(x_train, y_train, x_test, y_test, k_list, save_models=False, save_
 
         if save_models:
             print("Saving Model...")
+            # 保存 joblib 模型路径到结果表，方便后续 load_model_and_scaler() 直接复现。
             saving_dir = os.path.join(save_dir, "neigh_model_k{}.joblib".format(str(int(i))))
             dump(neigh_model, saving_dir)
             to_append["model_path"] = os.path.abspath(saving_dir)
@@ -95,7 +100,8 @@ def train_dt(x_train, y_train, x_test, y_test, parameters_dict, save_models=Fals
     Returns:
         DataFrame: contains the performance metrics for all trained models.
     """
-    # Creating DataFrame to store performance regression metrics
+    # Decision Tree 调参结果表保留 max_depth、min_samples_split 和 min_samples_leaf，
+    # 便于后续按物理任务或误差指标筛选树复杂度。
     model_error_metrics = pd.DataFrame(columns=[
         "id", "max_depth", "mss", "msl",
         "train_mae", "train_mse", "train_evs", "train_mae_m", "train_r2",
@@ -108,7 +114,8 @@ def train_dt(x_train, y_train, x_test, y_test, parameters_dict, save_models=Fals
         list(parameters_dict["min_leaf_list"])]
     total_num_iterations = len(list(itertools.product(*a)))
 
-    # if tuning:
+    # 三层循环遍历完整参数网格。mss <= msl 的组合在 sklearn 中没有意义，
+    # 因此直接跳过并记录迭代进度。
     loop_number = 0  # ORIGINAL INDENT
     for i in parameters_dict["max_depth_list"]:
         for mss in parameters_dict["min_split_list"]:
@@ -122,6 +129,7 @@ def train_dt(x_train, y_train, x_test, y_test, parameters_dict, save_models=Fals
                     start_training_time = time.time()
                     print("Training Decision Tree Regressor")
                     print("Max Depth = {}; Min Samples Split = {}; Min Samples Leaf = {}".format(i, mss, msl))
+                    # 树模型不需要特征缩放，但对深度和叶节点样本数非常敏感。
                     dt_model = tree.DecisionTreeRegressor(max_depth=i, min_samples_split=mss, min_samples_leaf=msl)
                     dt_model.fit(x_train, y_train)
                     stop_training_time = time.time()
@@ -179,7 +187,8 @@ def train_xgb(x_train, y_train, x_test, y_test, parameters_dict, save_models=Fal
     Returns:
         DataFrame: contains the performance metrics for all trained models.
     """
-    # Creating DataFrame to store performance regression metrics
+    # XGBoost 训练结果除了误差外，还记录每组参数的训练耗时。
+    # 如果保存模型，则额外写入 model_path，供 ACE 生成或离线推理复用。
     if save_models:
         model_error_metrics = pd.DataFrame(columns=[
             "id", "max_depth", "num_estimator", "lr",
@@ -198,6 +207,7 @@ def train_xgb(x_train, y_train, x_test, y_test, parameters_dict, save_models=Fal
     total_num_iterations = len(list(itertools.product(*a)))
 
     all_dict = {}
+    # xgboost 原生训练接口使用 DMatrix，能更高效地组织稀疏/密集特征。
     dtrain = xgb.DMatrix(x_train.values, y_train.values)
 
     evallist = [(dtrain, 'train')]
@@ -211,7 +221,8 @@ def train_xgb(x_train, y_train, x_test, y_test, parameters_dict, save_models=Fal
                 print("Training Gradient Boosting Trees")
                 print("Max Depth = {}; Number of Estimators = {}; Learning Rate = {}".format(i, num_estimator, lr))
 
-                # specify parameters via map
+                # param 是 XGBoost 的核心超参数集合；objective 使用平方误差回归，
+                # tree_method="hist" 通常比精确分裂更快，适合批量网格搜索。
                 param = {"booster": "gbtree", "verbosity": 0, 'eta': lr, "gamma": 0, 'max_depth': i, "lambda": 1,
                          "tree_method": "hist", 'objective': 'reg:squarederror'}
                 progress = dict()
@@ -241,6 +252,7 @@ def train_xgb(x_train, y_train, x_test, y_test, parameters_dict, save_models=Fal
                     dump(xgb_model, saving_dir)
                     to_append["model_path"] = os.path.abspath(saving_dir)
 
+                # progress 保存每轮 boosting 的训练指标，可用于绘制学习曲线。
                 all_dict.update({model_name: pd.DataFrame(progress["train"])})
                 model_error_metrics = model_error_metrics.append(to_append)
                 loop_number = loop_number + 1
